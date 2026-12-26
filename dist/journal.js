@@ -81,7 +81,9 @@ function meaning(r) {
 }
 function refresh(s) {
     const changed = [];
-    s.proofs = s.proofs.filter((p) => supports(s.rows, p.shard, p.id, p.rev));
+    s.proofs = s.proofs.filter((p) => p.disputed
+        ? s.rows.some((r) => r.shard === p.shard && r.rev === p.rev)
+        : supports(s.rows, p.shard, p.id, p.rev));
     s.suggestions.sort((a, b) => a.shard < b.shard ? -1 : a.shard > b.shard ? 1 : a.id - b.id);
     s.suggestions = s.suggestions.filter((p) => witness(s, p));
     for (const watch of s.watches) {
@@ -244,7 +246,10 @@ export class Journal {
             throw Error("denied");
         this.transaction(g, (s) => {
             for (const conflict of disputes) {
-                if (!supports(s.rows, conflict.shard, conflict.id, conflict.rev))
+                const head = s.rows.find((r) => r.shard === conflict.shard);
+                if (!head || head.rev < conflict.rev)
+                    throw Error("source-required");
+                if (head.rev > conflict.rev)
                     continue;
                 const proof = s.proofs.find((p) => p.shard === conflict.shard &&
                     p.id === conflict.id &&

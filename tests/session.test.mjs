@@ -479,3 +479,25 @@ test("a large binding cannot strand a replay cursor", (t) => {
     1,
   );
 });
+test("a dispute arriving between a count and detail prevents stale suggestion replay", (t) => {
+  const a = fixture(t),
+    b = new Journal();
+  t.after(() => b.close());
+  propose(fresh(a), linux, "undetermined");
+  const original = a.recorded(g);
+  fresh(a, { excerpt: () => ({ reference: "conflict", text: "other" }) }).call(
+    "excerpt",
+    linux,
+  );
+  const withdrawal = a.recorded(g);
+  assert.throws(
+    () => b.applyRecorded(g, withdrawal, () => true),
+    /source-required/,
+  );
+  b.receive(g, new Reference().pull(g.scope, target, false));
+  b.applyRecorded(g, withdrawal, () => true);
+  b.receive(g, rows);
+  b.applyRecorded(g, original, () => true);
+  assert.deepEqual(b.recorded(g), withdrawal);
+  assert.deepEqual(fresh(b).call("ask", q).suggestions, []);
+});

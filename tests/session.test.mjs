@@ -415,3 +415,67 @@ test("an owner rejection is terminal for this revision, including across replica
   assert.deepEqual(fresh(other).call("ask", q).suggestions, []);
   assert.equal(other.recorded(g).records[0].review, "owner-rejected");
 });
+test("forward a disputed excerpt withdrawal without sending any protected log", (t) => {
+  const a = fixture(t),
+    b = fixture(t),
+    c = fixture(t);
+  propose(fresh(a), linux, "undetermined");
+  const before = a.recorded(g);
+  b.applyRecorded(g, before, () => true);
+  fresh(a, {
+    excerpt: () => ({ reference: "incompatible", text: "secret" }),
+  }).call("excerpt", linux);
+  const dispute = a.recorded(g);
+  assert.deepEqual(dispute.disputes, [linux]);
+  assert.ok(!JSON.stringify(dispute).includes("secret"));
+  b.applyRecorded(g, dispute, () => true);
+  assert.deepEqual(b.recorded(g).records, []);
+  c.applyRecorded(g, b.recorded(g), () => true);
+  c.applyRecorded(g, before, () => true);
+  assert.deepEqual(c.recorded(g).records, []);
+  c.receive(g, [rerun]);
+  c.applyRecorded(g, dispute, () => true);
+  assert.deepEqual(c.recorded(g).disputes, []);
+});
+test("a large binding cannot strand a replay cursor", (t) => {
+  const j = new Journal();
+  t.after(() => j.close());
+  const grant = {
+    ...g,
+    epoch: "X".repeat(64),
+    policy: "P".repeat(64),
+    parents: ["a", "b", "c"].map((v) => ({
+      kt: v.repeat(64),
+      pk: v.repeat(64),
+    })),
+  };
+  const s = fresh(
+    j,
+    { excerpt: () => ({ text: "lab", reference: "E".repeat(24) }) },
+    () => grant,
+  );
+  const rev = Number.MAX_SAFE_INTEGER,
+    req = { required: { linux: rev, mac: rev, win: rev }, detail: true };
+  const suggestions = [];
+  for (const shard of Object.keys(req.required)) {
+    j.receive(grant, [
+      { view, build: 84, shard, rev, failed: 3, total: 3, ids: [0, 1, 2] },
+    ]);
+    if (shard === "win") continue;
+    for (const id of [0, 1, 2])
+      suggestions.push(
+        propose(s, { shard, rev, id }, "readiness-timeout").idempotencyKey,
+      );
+  }
+  const { cursor } = s.call("poll", req);
+  for (const key of suggestions.slice(0, 2)) j.approve(grant, key);
+  const result = s.call("poll", { ...req, cursor });
+  assert.equal(result.status, "delta");
+  assert.notEqual(result.cursor, cursor);
+  assert.equal(result.events.length, 1);
+  assert.equal(result.more, true);
+  assert.equal(
+    s.call("poll", { ...req, cursor: result.cursor }).events.length,
+    1,
+  );
+});

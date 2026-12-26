@@ -129,6 +129,18 @@ export class Session {
         return invalid;
       const out = this.#run(name as Operation, input);
       if (!this.checkAccess()) return denied;
+      // Include the SDK's text and structured forms, plus the full binding.
+      // Trim the page before choosing its cursor. Never strand a large page.
+      if (
+        name === "poll" &&
+        Array.isArray(out.events) &&
+        out.events.length > 1 &&
+        Buffer.byteLength(JSON.stringify(toolResult(out))) > 8192
+      ) {
+        out.events.pop();
+        out.cursor = out.events[0].id;
+        out.more = true;
+      }
       const text = JSON.stringify(out);
       const payload =
         delivery === "tool"

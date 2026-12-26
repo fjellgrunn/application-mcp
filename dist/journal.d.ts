@@ -85,6 +85,11 @@ export declare class Journal {
             prompt: string;
         };
         records: Suggestion[];
+        disputes: {
+            shard: "mac" | "linux" | "win";
+            id: number;
+            rev: number;
+        }[];
     };
     /** Require a live host-verified grant for this exact recording authority.
      * The verifier checks the authenticated origin, evidence references and

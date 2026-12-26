@@ -220,6 +220,9 @@ export class Journal {
         return this.transaction(g, (s) => ({
             context: provenance(g),
             records: s.suggestions,
+            disputes: s.proofs
+                .filter((p) => p.disputed)
+                .map(({ shard, id, rev }) => ({ shard, id, rev })),
         }));
     }
     /** Require a live host-verified grant for this exact recording authority.
@@ -228,14 +231,29 @@ export class Journal {
     applyRecorded(g, packet, verify) {
         if (g.access !== "evidence")
             throw Error("denied");
-        const { context, records } = z
-            .strictObject({ context: z.unknown(), records: z.array(recorded).max(9) })
+        const { context, records, disputes } = z
+            .strictObject({
+            context: z.unknown(),
+            records: z.array(recorded).max(9),
+            disputes: z.array(selection).max(9),
+        })
             .parse(packet);
         const expected = provenance(g);
         if (!equal(context, expected) ||
-            verify(structuredClone({ context: expected, records })) !== true)
+            verify(structuredClone({ context: expected, records, disputes })) !== true)
             throw Error("denied");
         this.transaction(g, (s) => {
+            for (const conflict of disputes) {
+                if (!supports(s.rows, conflict.shard, conflict.id, conflict.rev))
+                    continue;
+                const proof = s.proofs.find((p) => p.shard === conflict.shard &&
+                    p.id === conflict.id &&
+                    p.rev === conflict.rev);
+                if (proof)
+                    proof.disputed = true;
+                else
+                    s.proofs.push({ ...conflict, reference: "", disputed: true });
+            }
             for (const r of records) {
                 if (!supports(s.rows, r.shard, r.id, r.rev))
                     throw Error("withdrawn");

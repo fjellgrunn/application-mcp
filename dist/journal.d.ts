@@ -21,7 +21,7 @@ export type Proof = z.infer<typeof selection> & {
 };
 export type Suggestion = Proof & {
     label: z.infer<typeof label>;
-    review: "suggested" | "owner-approved";
+    review: "suggested" | "owner-approved" | "owner-rejected";
     idempotencyKey: string;
 };
 type Reading = ReturnType<typeof reference> & {
@@ -42,9 +42,13 @@ interface Watch {
 export interface State {
     rows: Row[];
     suggestions: Suggestion[];
+    proofs: (Proof & {
+        disputed: boolean;
+    })[];
     watches: Watch[];
     closed: boolean;
 }
+export declare function witness(s: State, p: Proof): boolean;
 export declare function read(state: State, q: Question): Reading;
 export declare function poll(s: State, q: Question, cursor?: string): {
     status: string;
@@ -68,12 +72,14 @@ export declare class Journal {
     listen(fn: (key: string, q: Question[]) => void): () => boolean;
     transaction<T>(g: Grant, fn: (s: State) => T): T;
     usable(g: Grant): boolean;
+    cursor(g: Grant, detail: boolean): string | undefined;
     /** Trusted host only. Export the already sampled record, never log text. */
     recorded(g: Grant): {
         context: {
             view: string;
             scope: import("@fjell/read-provider").Scope;
             namespace: string;
+            subject: string;
             expires: number;
             model: string;
             prompt: string;
@@ -86,6 +92,7 @@ export declare class Journal {
     applyRecorded(g: Grant, packet: unknown, verify: (copy: ReturnType<Journal["recorded"]>) => boolean): void;
     receive(g: Grant, rows: unknown[]): void;
     revoke(g: Grant): void;
+    reject(g: Grant, id: string): Suggestion;
     approve(g: Grant, id: string): Suggestion;
 }
 export declare function sourceKey(g: Grant, shard: Shard, id: number): {

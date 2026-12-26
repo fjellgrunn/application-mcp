@@ -140,3 +140,123 @@ test("count-only subscriptions and grant expiry", async (t) => {
   assert.deepEqual(messages, [uri]);
   j.close();
 });
+test("slow notifications are coalesced and dropped after unsubscribe or transport failure", async (t) => {
+  const j = new Journal(),
+    session = new Session(j, new Reference(), () => synthetic);
+  const server = application(session),
+    client = real();
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(b), client.connect(a)]);
+  const uri = "fjell://build/84/ids";
+  await client.subscribeResource({ uri });
+  assert.equal(session.metrics.modelBytes, 0);
+  const pending = [];
+  server.sendResourceUpdated = () =>
+    new Promise((resolve, reject) => pending.push({ resolve, reject }));
+  const advance = (rev) =>
+    j.receive(synthetic, [
+      {
+        view,
+        build: 84,
+        shard: "linux",
+        rev,
+        failed: 1,
+        total: 3,
+        ids: [rev % 2],
+      },
+    ]);
+  for (let n = 3; n < 23; n++) advance(n);
+  assert.equal(pending.length, 1);
+  pending[0].resolve();
+  await drain();
+  assert.equal(pending.length, 2);
+  advance(23);
+  await client.unsubscribeResource({ uri });
+  pending[1].resolve();
+  await drain();
+  assert.equal(pending.length, 2);
+  await client.subscribeResource({ uri });
+  advance(24);
+  pending[2].reject(Error("slow"));
+  await drain();
+  advance(25);
+  assert.equal(pending.length, 3);
+  await client.close();
+  await server.close();
+  j.close();
+});
+test("the client wakes after a commit by a second SQLite handle", async (t) => {
+  const fs = await import("node:fs"),
+    os = await import("node:os"),
+    path = await import("node:path");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fjell-notify-"));
+  const file = path.join(dir, "test.sqlite");
+  const reader = new Journal(file),
+    writer = new Journal(file);
+  t.after(() => {
+    reader.close();
+    writer.close();
+    fs.rmSync(dir, { recursive: true });
+  });
+  const { client, messages } = await link(t, reader, () => synthetic);
+  const uri = "fjell://build/84/count";
+  await client.subscribeResource({ uri });
+  writer.receive(
+    synthetic,
+    new Reference().pull(synthetic.scope, target, false),
+  );
+  await new Promise((resolve) => setTimeout(resolve, 1200));
+  assert.deepEqual(messages, [uri]);
+});
+test("nine suggestions and dense review pages respect the actual SDK response budget", async (t) => {
+  const j = new Journal();
+  const source = new Reference();
+  source.excerpt = (shard, id) => ({
+    reference: shard + "-" + id + "x".repeat(48),
+    text: "example",
+  });
+  const session = new Session(j, source, () => synthetic);
+  const server = application(session),
+    client = real();
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(b), client.connect(a)]);
+  t.after(async () => {
+    await client.close();
+    await server.close();
+    j.close();
+  });
+  const call = async (name, args) => {
+    const prior = session.metrics.sdkBytes;
+    const result = await client.callTool({ name, arguments: args });
+    const size = Buffer.byteLength(JSON.stringify(result));
+    assert.ok(size <= 8192);
+    if (!result.isError) assert.equal(session.metrics.sdkBytes - prior, size);
+    return result.structuredContent;
+  };
+  const keys = [];
+  for (const [shard, rev] of Object.entries(target)) {
+    j.receive(synthetic, [
+      { view, build: 84, rev, shard, total: 3, failed: 3, ids: [0, 1, 2] },
+    ]);
+    for (let id = 0; id < 3; id++) {
+      const { receipt } = await call("excerpt", { shard, id, rev });
+      const r = await call("propose", { receipt, label: "readiness-timeout" });
+      keys.push(r.idempotencyKey);
+    }
+  }
+  assert.equal((await call("ask", q)).suggestions.length, 9);
+  const { cursor } = await call("poll", q);
+  j.approve(synthetic, keys[0]);
+  j.approve(synthetic, keys[1]);
+  const page = await call("poll", { ...q, cursor });
+  assert.equal(page.events.length, 1);
+  assert.equal(page.more, true);
+  assert.equal(
+    (await call("poll", { ...q, cursor: page.cursor })).events.length,
+    1,
+  );
+  let last;
+  for (let i = 0; i < 32; i++) last = await call("poll", { ...q, cursor });
+  assert.equal(last.status, "limit");
+  assert.ok(session.metrics.sdkBytes <= 120000);
+});

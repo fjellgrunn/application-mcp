@@ -1,9 +1,9 @@
 import { reference, scopeOf } from "./exact.js";
 import { DatabaseSync } from "node:sqlite";
-import { randomUUID } from "node:crypto";
+import { randomUUID, createHash } from "node:crypto";
 import { isDeepStrictEqual as equal } from "node:util";
 import { z } from "zod";
-import { merge, supports, binding, version, owner, evidence, } from "./provider.js";
+import { merge, supports, binding, version, owner, evidence, target, } from "./provider.js";
 export const label = z.enum([
     "readiness-timeout",
     "unexpected-order",
@@ -21,7 +21,7 @@ export const selection = z.strictObject({
 const recorded = selection.extend({
     reference: evidence.shape.reference,
     label,
-    review: z.enum(["suggested", "owner-approved"]),
+    review: z.enum(["suggested", "owner-approved", "owner-rejected"]),
     idempotencyKey: z.uuid(),
 });
 function provenance(g) {
@@ -29,10 +29,33 @@ function provenance(g) {
         view: "failed-tests/1",
         scope: scopeOf(g),
         namespace: g.scope,
+        subject: createHash("sha256")
+            .update(JSON.stringify([g.epoch, g.principal]))
+            .digest("hex"),
         expires: g.expires,
         model: g.model,
         prompt: g.prompt,
     };
+}
+// Contradictory excerpt references have no tie breaker. Only an owner
+// revision advance can restore interpretation support for that source.
+export function witness(s, p) {
+    if (!supports(s.rows, p.shard, p.id, p.rev))
+        return false;
+    const prior = s.proofs.find((x) => x.shard === p.shard && x.id === p.id && x.rev === p.rev);
+    if (!prior) {
+        s.proofs.push({
+            shard: p.shard,
+            id: p.id,
+            rev: p.rev,
+            reference: p.reference,
+            disputed: false,
+        });
+        return true;
+    }
+    if (prior.reference !== p.reference)
+        prior.disputed = true;
+    return !prior.disputed;
 }
 export function read(state, q) {
     const required = { ...q.required };
@@ -46,7 +69,7 @@ export function read(state, q) {
         return a;
     return {
         ...a,
-        suggestions: state.suggestions.filter((s) => s.rev >= q.required[s.shard]),
+        suggestions: state.suggestions.filter((s) => s.review !== "owner-rejected" && s.rev >= q.required[s.shard]),
     };
 }
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
@@ -58,8 +81,9 @@ function meaning(r) {
 }
 function refresh(s) {
     const changed = [];
+    s.proofs = s.proofs.filter((p) => supports(s.rows, p.shard, p.id, p.rev));
     s.suggestions.sort((a, b) => a.shard < b.shard ? -1 : a.shard > b.shard ? 1 : a.id - b.id);
-    s.suggestions = s.suggestions.filter((p) => supports(s.rows, p.shard, p.id, p.rev));
+    s.suggestions = s.suggestions.filter((p) => witness(s, p));
     for (const watch of s.watches) {
         const reading = read(s, watch.q);
         const old = watch.reading;
@@ -82,8 +106,12 @@ function refresh(s) {
 export function poll(s, q, cursor) {
     let w = s.watches.find((x) => same(x.q, q));
     if (!w) {
-        if (s.watches.length >= 16)
-            throw Error("capacity");
+        // Keep the two published resources pinned. Expired custom watches
+        // transparently resnapshot on their next cursor-based request.
+        if (s.watches.length >= 16) {
+            const oldest = s.watches.findIndex((x) => !same(x.q.required, target));
+            s.watches.splice(oldest, 1);
+        }
         const reading = read(s, q);
         w = {
             q,
@@ -101,6 +129,8 @@ export function poll(s, q, cursor) {
             reading: w.reading,
         };
     const events = w.events.slice(index + 1, index + 3);
+    if (events.length === 2 && Buffer.byteLength(JSON.stringify(events)) > 3000)
+        events.pop();
     return {
         status: "delta",
         events,
@@ -115,7 +145,7 @@ export class Journal {
     #listeners = new Set();
     constructor(path = ":memory:") {
         this.#db = new DatabaseSync(path);
-        this.#db.exec("PRAGMA busy_timeout=2000; CREATE TABLE IF NOT EXISTS questions_v1(context TEXT PRIMARY KEY, state TEXT NOT NULL)");
+        this.#db.exec("PRAGMA busy_timeout=2000; CREATE TABLE IF NOT EXISTS audiences_v1(audience TEXT PRIMARY KEY, context TEXT NOT NULL); CREATE TABLE IF NOT EXISTS questions_v1(context TEXT PRIMARY KEY, state TEXT NOT NULL)");
     }
     close() {
         this.#db.close();
@@ -129,12 +159,17 @@ export class Journal {
         this.#db.exec("BEGIN IMMEDIATE");
         let changed, result;
         try {
+            this.#db
+                .prepare("INSERT OR IGNORE INTO audiences_v1 VALUES (?,?)")
+                .run(g.epoch, key);
+            if (!this.#matches(g, key))
+                throw Error("denied");
             const row = this.#db
                 .prepare("SELECT state FROM questions_v1 WHERE context=?")
                 .get(key);
             const s = row
                 ? JSON.parse(String(row.state))
-                : { rows: [], suggestions: [], watches: [], closed: false };
+                : { rows: [], proofs: [], suggestions: [], watches: [], closed: false };
             if (s.closed || g.expires <= Date.now())
                 throw Error("denied");
             result = fn(s);
@@ -155,11 +190,28 @@ export class Journal {
                 fn(key, changed);
         return structuredClone(result);
     }
+    #matches(g, key) {
+        const bound = this.#db
+            .prepare("SELECT context FROM audiences_v1 WHERE audience=?")
+            .get(g.epoch);
+        return !bound || bound.context === key;
+    }
     usable(g) {
+        if (!this.#matches(g, JSON.stringify(binding(g))))
+            return false;
         const row = this.#db
             .prepare("SELECT state FROM questions_v1 WHERE context=?")
             .get(JSON.stringify(binding(g)));
         return (g.expires > Date.now() && (!row || !JSON.parse(String(row.state)).closed));
+    }
+    cursor(g, detail) {
+        const raw = this.#db
+            .prepare("SELECT state FROM questions_v1 WHERE context=?")
+            .get(JSON.stringify(binding(g)));
+        const state = JSON.parse(String(raw?.state ?? "{}"));
+        return state.watches
+            ?.find((w) => w.q.detail === detail && same(w.q.required, target))
+            ?.events.at(-1)?.id;
     }
     /** Trusted host only. Export the already sampled record, never log text. */
     recorded(g) {
@@ -187,14 +239,19 @@ export class Journal {
             for (const r of records) {
                 if (!supports(s.rows, r.shard, r.id, r.rev))
                     throw Error("withdrawn");
+                if (!witness(s, r))
+                    continue;
                 const prior = s.suggestions.find((p) => p.idempotencyKey === r.idempotencyKey ||
                     (p.shard === r.shard && p.id === r.id));
                 if (!prior)
                     s.suggestions.push(r);
                 else if (!equal({ ...prior, review: r.review }, r))
                     throw Error("owner-review-required");
-                else if (r.review === "owner-approved")
+                else if (r.review !== "suggested") {
+                    if (prior.review !== "suggested" && prior.review !== r.review)
+                        throw Error("owner-review-required");
                     prior.review = r.review;
+                }
             }
         });
     }
@@ -211,12 +268,20 @@ export class Journal {
         for (const fn of this.#listeners)
             fn(key, []);
     }
+    reject(g, id) {
+        return this.#review(g, id, "owner-rejected");
+    }
     approve(g, id) {
+        return this.#review(g, id, "owner-approved");
+    }
+    #review(g, id, decision) {
         return this.transaction(g, (s) => {
             const entry = s.suggestions.find((x) => x.idempotencyKey === id);
             if (!entry)
                 throw Error("missing");
-            entry.review = "owner-approved";
+            if (entry.review !== "suggested" && entry.review !== decision)
+                throw Error("owner-review-required");
+            entry.review = decision;
             return entry;
         });
     }

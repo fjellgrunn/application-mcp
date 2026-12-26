@@ -1,7 +1,7 @@
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { ListToolsRequestSchema, CallToolRequestSchema, ListResourcesRequestSchema, ReadResourceRequestSchema, SubscribeRequestSchema, UnsubscribeRequestSchema, McpError, ErrorCode, } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
-import { Session, args } from "./session.js";
+import { Session, args, toolResult } from "./session.js";
 import { target } from "./provider.js";
 export { Session, Journal };
 import { Journal } from "./journal.js";
@@ -35,23 +35,20 @@ const resources = [
 export function application(session) {
     const server = new Server({ name: "fjell-application-mcp", version: "0.1.0" }, { capabilities: { tools: {}, resources: { subscribe: true } } });
     const watches = new Set();
+    const positions = new Map();
     const available = () => session.checkAccess() ? resources.slice(0, session.identities ? 2 : 1) : [];
-    function watch(uri) {
+    function watch(uri, subscribe = false) {
         const i = resources.findIndex((r) => r.uri === uri);
         if (i === -1)
             throw new McpError(ErrorCode.InvalidParams, "Unavailable");
-        return session.call("poll", { required: target, detail: i === 1 });
+        return session.call("poll", { required: target, detail: i === 1 }, subscribe ? "subscribe" : uri);
     }
     server.setRequestHandler(ListToolsRequestSchema, () => ({
         tools: session.checkAccess() ? tools : [],
     }));
     server.setRequestHandler(CallToolRequestSchema, ({ params }) => {
         const data = session.call(params.name, params.arguments);
-        return {
-            content: [{ type: "text", text: JSON.stringify(data) }],
-            structuredContent: data,
-            isError: ["invalid-request", "access-lost", "limit"].includes(String(data.status)),
-        };
+        return toolResult(data);
     });
     server.setRequestHandler(ListResourcesRequestSchema, () => ({
         resources: available(),
@@ -62,8 +59,10 @@ export function application(session) {
         ],
     }));
     server.setRequestHandler(SubscribeRequestSchema, ({ params: { uri } }) => {
-        if (watch(uri).status !== "snapshot")
+        const current = watch(uri, true);
+        if (current.status !== "snapshot")
             throw new McpError(ErrorCode.InvalidParams, "Unavailable");
+        positions.set(uri, current.cursor);
         watches.add(uri);
         return {};
     });
@@ -71,22 +70,49 @@ export function application(session) {
         watches.delete(uri);
         return {};
     });
+    // One send and one dirty bit per resource, including a slow transport.
+    const sending = new Set(), dirty = new Set();
+    async function notify(uri) {
+        if (sending.has(uri)) {
+            dirty.add(uri);
+            return;
+        }
+        sending.add(uri);
+        try {
+            do {
+                dirty.delete(uri);
+                await server.sendResourceUpdated({ uri });
+            } while (watches.has(uri) && dirty.has(uri) && session.checkAccess());
+        }
+        catch {
+            watches.delete(uri);
+        }
+        finally {
+            sending.delete(uri);
+            dirty.delete(uri);
+        }
+    }
     session.onChange((changes) => {
         for (const uri of watches) {
             if (!changes.length ||
                 changes.some((q) => q.detail === uri.endsWith("/ids") &&
                     JSON.stringify(q.required) === JSON.stringify(target))) {
-                void server
-                    .sendResourceUpdated({ uri })
-                    .catch(() => watches.delete(uri));
+                if (changes.length)
+                    positions.set(uri, session.cursor(uri.endsWith("/ids")));
+                void notify(uri);
             }
         }
         if (!changes.length)
             watches.clear();
     });
     const timer = setInterval(() => {
-        if (watches.size)
-            session.checkAccess();
+        for (const uri of watches) {
+            const cursor = session.cursor(uri.endsWith("/ids"));
+            if (cursor && positions.get(uri) !== cursor) {
+                positions.set(uri, cursor);
+                void notify(uri);
+            }
+        }
     }, 1000);
     timer.unref();
     server.onclose = () => {

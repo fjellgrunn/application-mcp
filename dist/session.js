@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import {} from "@fjell/sync";
-import { exact } from "./exact.js";
-import { Journal, sourceKey, label, selection, poll, } from "./journal.js";
+import { exact, scopeOf } from "./exact.js";
+import { Journal, witness, sourceKey, label, selection, poll, } from "./journal.js";
 import { binding, evidence, grant, question, supports, } from "./provider.js";
 export const args = {
     ask: question,
@@ -13,6 +13,13 @@ export const args = {
 };
 const denied = { status: "access-lost", next: "stop" };
 const invalid = { status: "invalid-request", next: "stop" };
+export function toolResult(data) {
+    return {
+        content: [{ type: "text", text: JSON.stringify(data) }],
+        structuredContent: data,
+        isError: ["invalid-request", "access-lost", "limit"].includes(String(data.status)),
+    };
+}
 export class Session {
     #receipts = new Map();
     #g;
@@ -29,6 +36,7 @@ export class Session {
         backendReads: 0,
         backendBytes: 0,
         modelBytes: 0,
+        sdkBytes: 0,
     };
     constructor(journal, source, current, optimize = false) {
         this.#journal = journal;
@@ -78,13 +86,18 @@ export class Session {
             this.close();
         return !this.#closed;
     }
+    cursor(detail) {
+        if (!this.checkAccess() || (detail && !this.identities))
+            return;
+        return this.#journal.cursor(this.#g, detail);
+    }
     onChange(fn) {
         this.#listeners.add(fn);
     }
-    call(name, input) {
+    call(name, input, delivery = "tool") {
         if (!this.checkAccess())
             return denied;
-        if (++this.metrics.calls > 64 || this.metrics.modelBytes > 120000 - 8192)
+        if (++this.metrics.calls > 64 || this.metrics.sdkBytes > 120000 - 8192)
             return { status: "limit", next: "stop" };
         try {
             if (!Object.hasOwn(args, name) ||
@@ -93,10 +106,22 @@ export class Session {
             const out = this.#run(name, input);
             if (!this.checkAccess())
                 return denied;
-            const bytes = Buffer.byteLength(JSON.stringify(out));
+            const text = JSON.stringify(out);
+            const payload = delivery === "tool"
+                ? toolResult(out)
+                : delivery === "subscribe"
+                    ? {}
+                    : {
+                        contents: [
+                            { uri: delivery, mimeType: "application/json", text },
+                        ],
+                    };
+            const bytes = Buffer.byteLength(JSON.stringify(payload));
             if (bytes > 8192)
                 return { status: "limit", next: "stop" };
-            this.metrics.modelBytes += bytes;
+            this.metrics.sdkBytes += bytes;
+            if (delivery !== "subscribe")
+                this.metrics.modelBytes += Buffer.byteLength(text);
             return out;
         }
         catch {
@@ -123,7 +148,7 @@ export class Session {
                 if (!value)
                     return { status: "unavailable-history", next: "stop" };
                 const { reference, text } = evidence.parse(value);
-                if (!j.transaction(g, (s) => supports(s.rows, shard, id, rev)))
+                if (!j.transaction(g, (s) => witness(s, { shard, id, rev, reference })))
                     return { status: "withdrawn", next: "stop" };
                 const receipt = randomUUID();
                 this.#receipts.set(receipt, { shard, id, rev, reference });
@@ -148,7 +173,15 @@ export class Session {
             return denied;
         const q = { required: req.required, detail: req.detail };
         if (name === "poll")
-            return j.transaction(g, (s) => poll(s, q, req.cursor));
+            return {
+                question: {
+                    version: "follow/1",
+                    view: "failed-tests/1",
+                    scope: scopeOf(g),
+                    ...q,
+                },
+                ...j.transaction(g, (s) => poll(s, q, req.cursor)),
+            };
         question.parse(input);
         const read = () => j.transaction(g, (s) => {
             const result = exact(g, s.rows, q, () => this.active(), this.#optimize);
@@ -166,7 +199,7 @@ export class Session {
                     ids[owner].push(id);
             const revisions = Object.fromEntries(s.rows.map((r) => [r.shard, r.rev]));
             const suggestions = q.detail
-                ? s.suggestions.filter((p) => p.rev === q.required[p.shard])
+                ? s.suggestions.filter((p) => p.review !== "owner-rejected" && p.rev === q.required[p.shard])
                 : undefined;
             return {
                 kind: "derived",
@@ -193,13 +226,15 @@ export class Session {
     }
     #suggest(s, proof, value) {
         const { shard, id, rev, reference } = proof;
-        if (!supports(s.rows, shard, id, rev))
+        if (!witness(s, proof))
             return { status: "withdrawn", next: "stop" };
         const g = this.#g;
         let suggestion = s.suggestions.find((p) => p.shard === shard && p.id === id && p.rev === rev);
         if (suggestion &&
             (suggestion.label !== value || suggestion.reference !== reference))
             return { status: "owner-review-required", next: "stop" };
+        if (suggestion?.review === "owner-rejected")
+            return { status: "withdrawn", next: "stop" };
         if (!suggestion) {
             suggestion = {
                 ...proof,

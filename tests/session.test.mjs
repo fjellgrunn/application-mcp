@@ -176,7 +176,8 @@ test("closed tool inputs and typed parent, tenant, policy and grant isolation", 
     { parents: [{ kt: "project", pk: "0" }] },
     { parents: [...g.parents, { kt: "tenant", pk: "x" }] },
   ]) {
-    const other = fresh(j, undefined, () => ({ ...g, ...changed }));
+    const epoch = crypto.randomUUID();
+    const other = fresh(j, undefined, () => ({ ...g, epoch, ...changed }));
     assert.deepEqual(other.call("ask", q).revisions, {});
     assert.equal(other.call("excerpt", mac).status, "unsupported");
     assert.equal(
@@ -197,7 +198,11 @@ test("closed tool inputs and typed parent, tenant, policy and grant isolation", 
     assert.equal(s.call("ask", x).status, "invalid-request");
   for (const name of ["sql", "file", "fetch", "__proto__", "approve"])
     assert.equal(s.call(name, {}).status, "invalid-request");
-  const limited = fresh(j, undefined, () => ({ ...g, access: "count" }));
+  const limited = fresh(j, undefined, () => ({
+    ...g,
+    epoch: "counts",
+    access: "count",
+  }));
   for (const [name, x] of [
     ["ask", q],
     ["refine", q],
@@ -259,7 +264,7 @@ test("atomic batches, deletion, disputes and bounded refinement", (t) => {
     );
   assert.equal(
     other.call("poll", { ...q, required: { ...target, win: 17 } }).status,
-    "invalid-request",
+    "snapshot",
   );
 });
 test("excerpts are bounded data and grants rechecked during reads", (t) => {
@@ -301,7 +306,10 @@ test("replicate a recorded suggestion only after verifying matching evidence and
   const packet = first.recorded(g);
   assert.equal(JSON.stringify(packet).includes("starting"), false);
   const yes = () => true;
-  assert.throws(() => first.recorded({ ...g, access: "count" }), /denied/);
+  assert.throws(
+    () => first.recorded({ ...g, epoch: "counts", access: "count" }),
+    /denied/,
+  );
   assert.throws(
     () => second.applyRecorded({ ...g, access: "identity" }, packet, yes),
     /denied/,
@@ -345,4 +353,65 @@ test("a journal revocation persists across fresh sessions and a concurrent sourc
   assert.equal(fresh(j, source).call("excerpt", linux).status, "withdrawn");
   j.revoke(g);
   assert.deepEqual(fresh(j).call("ask", q), lost);
+});
+test("reusing an audience across principals or tenants fails closed", (t) => {
+  const j = fixture(t);
+  const packet = j.recorded(g);
+  for (const other of [
+    { ...g, principal: "another" },
+    { ...g, scope: "east" },
+  ]) {
+    assert.deepEqual(fresh(j, undefined, () => other).call("ask", q), lost);
+    assert.throws(() => j.receive(other, rows), /denied/);
+    assert.throws(() => j.applyRecorded(other, packet, () => true), /denied/);
+  }
+});
+test("expired custom watches can be reclaimed without evicting published resources", (t) => {
+  const j = fixture(t),
+    s = fresh(j);
+  const standard = s.call("poll", q);
+  const custom = { ...q, required: { ...target, win: 2 } };
+  const x = s.call("poll", custom);
+  for (let n = 3; n <= 23; n++)
+    s.call("poll", { ...q, required: { ...target, win: n } });
+  const resumed = fresh(j);
+  assert.equal(resumed.call("poll", count).status, "snapshot");
+  assert.equal(
+    resumed.call("poll", { ...q, cursor: standard.cursor }).status,
+    "delta",
+  );
+  assert.equal(
+    resumed.call("poll", { ...custom, cursor: x.cursor }).status,
+    "resnapshot",
+  );
+});
+test("a conflicting evidence reference suppresses stale receipts in every session", (t) => {
+  const j = fixture(t),
+    a = fresh(j),
+    b = fresh(j, { excerpt: () => ({ text: "other", reference: "new" }) });
+  const { receipt } = a.call("excerpt", linux);
+  const req = { receipt, label: "readiness-timeout" };
+  assert.equal(a.call("propose", req).review, "suggested");
+  const cursor = a.call("poll", q).cursor;
+  assert.equal(b.call("excerpt", linux).status, "withdrawn");
+  assert.equal(a.call("propose", req).status, "withdrawn");
+  assert.equal(a.call("excerpt", linux).status, "withdrawn");
+  assert.equal(a.call("poll", { ...q, cursor }).events[0].kind, "withdrawn");
+  assert.deepEqual(j.recorded(g).records, []);
+});
+test("an owner rejection is terminal for this revision, including across replication", (t) => {
+  const j = fixture(t),
+    other = fixture(t),
+    s = fresh(j);
+  const proof = s.call("excerpt", mac),
+    req = { receipt: proof.receipt, label: "unexpected-order" };
+  const p = s.call("propose", req);
+  const packet = j.recorded(g);
+  j.reject(g, p.idempotencyKey);
+  assert.equal(s.call("propose", req).status, "withdrawn");
+  assert.throws(() => j.approve(g, p.idempotencyKey), /owner-review/);
+  other.applyRecorded(g, j.recorded(g), () => true);
+  other.applyRecorded(g, packet, () => true);
+  assert.deepEqual(fresh(other).call("ask", q).suggestions, []);
+  assert.equal(other.recorded(g).records[0].review, "owner-rejected");
 });

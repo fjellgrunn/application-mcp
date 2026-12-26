@@ -46,6 +46,14 @@ export declare const args: {
     }, z.core.$strict>;
 };
 export type Operation = keyof typeof args;
+export declare function toolResult(data: Record<string, unknown>): {
+    content: {
+        type: "text";
+        text: string;
+    }[];
+    structuredContent: Record<string, unknown>;
+    isError: boolean;
+};
 export declare class Session {
     #private;
     readonly metrics: {
@@ -53,12 +61,14 @@ export declare class Session {
         backendReads: number;
         backendBytes: number;
         modelBytes: number;
+        sdkBytes: number;
     };
     constructor(journal: Journal, source: Source, current: () => Grant | null, optimize?: boolean);
     get identities(): boolean;
     active(): boolean;
     close(): void;
     checkAccess(): boolean;
+    cursor(detail: boolean): string | undefined;
     onChange(fn: (q: Question[]) => void): void;
-    call(name: string, input: unknown): Record<string, unknown>;
+    call(name: string, input: unknown, delivery?: string): Record<string, unknown>;
 }

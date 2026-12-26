@@ -1,6 +1,6 @@
 import { reference, scopeOf } from "./exact.js";
 import { DatabaseSync } from "node:sqlite";
-import { randomUUID } from "node:crypto";
+import { randomUUID, createHash } from "node:crypto";
 import type { Shard } from "@fjell/sync";
 import { isDeepStrictEqual as equal } from "node:util";
 import { z } from "zod";
@@ -14,6 +14,7 @@ import {
   version,
   owner,
   evidence,
+  target,
 } from "./provider.js";
 
 export const label = z.enum([
@@ -33,13 +34,13 @@ export const selection = z.strictObject({
 export type Proof = z.infer<typeof selection> & { reference: string };
 export type Suggestion = Proof & {
   label: z.infer<typeof label>;
-  review: "suggested" | "owner-approved";
+  review: "suggested" | "owner-approved" | "owner-rejected";
   idempotencyKey: string;
 };
 const recorded = selection.extend({
   reference: evidence.shape.reference,
   label,
-  review: z.enum(["suggested", "owner-approved"]),
+  review: z.enum(["suggested", "owner-approved", "owner-rejected"]),
   idempotencyKey: z.uuid(),
 });
 function provenance(g: Grant) {
@@ -47,6 +48,9 @@ function provenance(g: Grant) {
     view: "failed-tests/1",
     scope: scopeOf(g),
     namespace: g.scope,
+    subject: createHash("sha256")
+      .update(JSON.stringify([g.epoch, g.principal]))
+      .digest("hex"),
     expires: g.expires,
     model: g.model,
     prompt: g.prompt,
@@ -68,8 +72,29 @@ interface Watch {
 export interface State {
   rows: Row[];
   suggestions: Suggestion[];
+  proofs: (Proof & { disputed: boolean })[];
   watches: Watch[];
   closed: boolean;
+}
+// Contradictory excerpt references have no tie breaker. Only an owner
+// revision advance can restore interpretation support for that source.
+export function witness(s: State, p: Proof) {
+  if (!supports(s.rows, p.shard, p.id, p.rev)) return false;
+  const prior = s.proofs.find(
+    (x) => x.shard === p.shard && x.id === p.id && x.rev === p.rev,
+  );
+  if (!prior) {
+    s.proofs.push({
+      shard: p.shard,
+      id: p.id,
+      rev: p.rev,
+      reference: p.reference,
+      disputed: false,
+    });
+    return true;
+  }
+  if (prior.reference !== p.reference) prior.disputed = true;
+  return !prior.disputed;
 }
 export function read(state: State, q: Question): Reading {
   const required = { ...q.required };
@@ -82,7 +107,9 @@ export function read(state: State, q: Question): Reading {
   if (!q.detail) return a;
   return {
     ...a,
-    suggestions: state.suggestions.filter((s) => s.rev >= q.required[s.shard]),
+    suggestions: state.suggestions.filter(
+      (s) => s.review !== "owner-rejected" && s.rev >= q.required[s.shard],
+    ),
   };
 }
 const same = (a: unknown, b: unknown) =>
@@ -95,12 +122,11 @@ function meaning(r: Reading) {
 }
 function refresh(s: State) {
   const changed: Question[] = [];
+  s.proofs = s.proofs.filter((p) => supports(s.rows, p.shard, p.id, p.rev));
   s.suggestions.sort((a, b) =>
     a.shard < b.shard ? -1 : a.shard > b.shard ? 1 : a.id - b.id,
   );
-  s.suggestions = s.suggestions.filter((p) =>
-    supports(s.rows, p.shard, p.id, p.rev),
-  );
+  s.suggestions = s.suggestions.filter((p) => witness(s, p));
   for (const watch of s.watches) {
     const reading = read(s, watch.q);
     const old = watch.reading;
@@ -130,7 +156,12 @@ function refresh(s: State) {
 export function poll(s: State, q: Question, cursor?: string) {
   let w = s.watches.find((x) => same(x.q, q));
   if (!w) {
-    if (s.watches.length >= 16) throw Error("capacity");
+    // Keep the two published resources pinned. Expired custom watches
+    // transparently resnapshot on their next cursor-based request.
+    if (s.watches.length >= 16) {
+      const oldest = s.watches.findIndex((x) => !same(x.q.required, target));
+      s.watches.splice(oldest, 1);
+    }
     const reading = read(s, q);
     w = {
       q,
@@ -148,6 +179,8 @@ export function poll(s: State, q: Question, cursor?: string) {
       reading: w.reading,
     };
   const events = w.events.slice(index + 1, index + 3);
+  if (events.length === 2 && Buffer.byteLength(JSON.stringify(events)) > 3000)
+    events.pop();
   return {
     status: "delta",
     events,
@@ -163,7 +196,7 @@ export class Journal {
   constructor(path = ":memory:") {
     this.#db = new DatabaseSync(path);
     this.#db.exec(
-      "PRAGMA busy_timeout=2000; CREATE TABLE IF NOT EXISTS questions_v1(context TEXT PRIMARY KEY, state TEXT NOT NULL)",
+      "PRAGMA busy_timeout=2000; CREATE TABLE IF NOT EXISTS audiences_v1(audience TEXT PRIMARY KEY, context TEXT NOT NULL); CREATE TABLE IF NOT EXISTS questions_v1(context TEXT PRIMARY KEY, state TEXT NOT NULL)",
     );
   }
   close() {
@@ -178,12 +211,16 @@ export class Journal {
     this.#db.exec("BEGIN IMMEDIATE");
     let changed: Question[], result: T;
     try {
+      this.#db
+        .prepare("INSERT OR IGNORE INTO audiences_v1 VALUES (?,?)")
+        .run(g.epoch, key);
+      if (!this.#matches(g, key)) throw Error("denied");
       const row = this.#db
         .prepare("SELECT state FROM questions_v1 WHERE context=?")
         .get(key);
       const s: State = row
         ? JSON.parse(String(row.state))
-        : { rows: [], suggestions: [], watches: [], closed: false };
+        : { rows: [], proofs: [], suggestions: [], watches: [], closed: false };
       if (s.closed || g.expires <= Date.now()) throw Error("denied");
       result = fn(s);
       changed = refresh(s);
@@ -200,13 +237,29 @@ export class Journal {
     if (changed.length) for (const fn of this.#listeners) fn(key, changed);
     return structuredClone(result);
   }
+  #matches(g: Grant, key: string) {
+    const bound = this.#db
+      .prepare("SELECT context FROM audiences_v1 WHERE audience=?")
+      .get(g.epoch);
+    return !bound || bound.context === key;
+  }
   usable(g: Grant) {
+    if (!this.#matches(g, JSON.stringify(binding(g)))) return false;
     const row = this.#db
       .prepare("SELECT state FROM questions_v1 WHERE context=?")
       .get(JSON.stringify(binding(g)));
     return (
       g.expires > Date.now() && (!row || !JSON.parse(String(row.state)).closed)
     );
+  }
+  cursor(g: Grant, detail: boolean) {
+    const raw = this.#db
+      .prepare("SELECT state FROM questions_v1 WHERE context=?")
+      .get(JSON.stringify(binding(g)));
+    const state: State = JSON.parse(String(raw?.state ?? "{}"));
+    return state.watches
+      ?.find((w) => w.q.detail === detail && same(w.q.required, target))
+      ?.events.at(-1)?.id;
   }
   /** Trusted host only. Export the already sampled record, never log text. */
   recorded(g: Grant) {
@@ -237,6 +290,7 @@ export class Journal {
     this.transaction(g, (s) => {
       for (const r of records) {
         if (!supports(s.rows, r.shard, r.id, r.rev)) throw Error("withdrawn");
+        if (!witness(s, r)) continue;
         const prior = s.suggestions.find(
           (p) =>
             p.idempotencyKey === r.idempotencyKey ||
@@ -245,7 +299,11 @@ export class Journal {
         if (!prior) s.suggestions.push(r);
         else if (!equal({ ...prior, review: r.review }, r))
           throw Error("owner-review-required");
-        else if (r.review === "owner-approved") prior.review = r.review;
+        else if (r.review !== "suggested") {
+          if (prior.review !== "suggested" && prior.review !== r.review)
+            throw Error("owner-review-required");
+          prior.review = r.review;
+        }
       }
     });
   }
@@ -261,11 +319,19 @@ export class Journal {
       .run(key, '{"closed":true}');
     for (const fn of this.#listeners) fn(key, []);
   }
+  reject(g: Grant, id: string) {
+    return this.#review(g, id, "owner-rejected");
+  }
   approve(g: Grant, id: string) {
+    return this.#review(g, id, "owner-approved");
+  }
+  #review(g: Grant, id: string, decision: "owner-approved" | "owner-rejected") {
     return this.transaction(g, (s) => {
       const entry = s.suggestions.find((x) => x.idempotencyKey === id);
       if (!entry) throw Error("missing");
-      entry.review = "owner-approved";
+      if (entry.review !== "suggested" && entry.review !== decision)
+        throw Error("owner-review-required");
+      entry.review = decision;
       return entry;
     });
   }

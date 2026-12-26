@@ -1,0 +1,59 @@
+{
+  "name": "@fjell/application-mcp",
+  "version": "0.1.0",
+  "description": "Scoped application answers, standing questions and reviewable hypotheses over Build 84.",
+  "license": "Apache-2.0",
+  "private": true,
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/fjellgrunn/application-mcp.git"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=22.14"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "docs",
+    "fixtures",
+    "examples",
+    "AGENTS.md",
+    "README.md",
+    "LICENSE",
+    "FJELL_AGENT.json",
+    "agent",
+    "src",
+    "tests",
+    "tsconfig.json"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "npm run build && node --test tests/*.test.mjs",
+    "example": "node examples/demo.mjs",
+    "start": "node dist/cli.js",
+    "lint": "prettier --check src tests examples",
+    "test:pg": "node examples/storage.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.8",
+    "pg": "8.16.3",
+    "prettier": "3.10.3",
+    "typescript": "5.9.3"
+  },
+  "dependencies": {
+    "@fjell/read-provider": "https://codeload.github.com/fjellgrunn/read-provider/tar.gz/555472e3fe95b4f71dab02a5a5dfe075641da317",
+    "@fjell/sync": "https://codeload.github.com/fjellgrunn/sync/tar.gz/2f22fc32a3efea0cecf28b435beabc3c35fe979c",
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "zod": "4.6.7"
+  },
+  "bin": {
+    "fjell-application-mcp": "dist/cli.js"
+  }
+}

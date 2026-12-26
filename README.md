@@ -4,7 +4,7 @@ Build 84 initially shows three failures. Two reports are old and one is absent.
 Can the build owner rely on that count? Ask the application, refine the answer,
 then keep watching as a rerun changes a failed test without changing the total.
 
-**Source edition 0.1.0** · [Agent instructions](AGENTS.md) · [API](agent/api.md) · [Operations](docs/playbooks.md) · [Evidence](docs/trial.md)
+**Source edition 0.1.0** · [Agent instructions](AGENTS.md) · [API](agent/api.md) · [Operations](docs/playbooks.md) · [Trial](docs/trial.md) · [Release checks](https://github.com/fjellgrunn/application-mcp/tree/1f85793c20cdc17576da2baf34a1ca1a7d53fc45/verification)
 
 This opt-in TypeScript server supports the fixed, disjoint Build 84 view.
 The [Doctor server](https://github.com/fjellgrunn/mcp) stays separate.

@@ -67,6 +67,23 @@ export declare class Journal {
     close(): void;
     listen(fn: (key: string, q: Question[]) => void): () => boolean;
     transaction<T>(g: Grant, fn: (s: State) => T): T;
+    usable(g: Grant): boolean;
+    /** Trusted host only. Export the already sampled record, never log text. */
+    recorded(g: Grant): {
+        context: {
+            view: string;
+            scope: import("@fjell/read-provider").Scope;
+            namespace: string;
+            expires: number;
+            model: string;
+            prompt: string;
+        };
+        records: Suggestion[];
+    };
+    /** Require a live host-verified grant for this exact recording authority.
+     * The verifier checks the authenticated origin, evidence references and
+     * owner approval if present. It must never trust peer-supplied roles. */
+    applyRecorded(g: Grant, packet: unknown, verify: (copy: ReturnType<Journal["recorded"]>) => boolean): void;
     receive(g: Grant, rows: unknown[]): void;
     revoke(g: Grant): void;
     approve(g: Grant, id: string): Suggestion;

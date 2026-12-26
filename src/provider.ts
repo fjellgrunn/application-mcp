@@ -12,7 +12,14 @@ export const question = z.strictObject({ required: cut, detail: z.boolean() });
 export type Question = z.infer<typeof question>;
 const code = z.string().regex(/^[a-zA-Z0-9_.:\/-]{1,64}$/);
 const parent = z.strictObject({
-  kt: code,
+  kt: z
+    .string()
+    .regex(/^[A-Za-z][A-Za-z0-9_]{0,63}$/)
+    .refine(
+      (x) =>
+        !Object.hasOwn(Object.prototype, x) &&
+        !["prototype", "test", "shard", "build"].includes(x),
+    ),
   pk: z.union([z.int().refine((x) => !Object.is(x, -0)), code]),
 });
 /** This object is supplied by the host, never by a tool argument. A grant
@@ -20,7 +27,11 @@ const parent = z.strictObject({
 export const grant = z.strictObject({
   principal: code,
   scope: code,
-  parents: z.array(parent).max(8),
+  schema: z.enum(["ci/1", "test/1"]),
+  parents: z
+    .array(parent)
+    .max(3)
+    .refine((ps) => new Set(ps.map((p) => p.kt)).size === ps.length),
   policy: code,
   epoch: code,
   expires: version,
@@ -33,7 +44,6 @@ export function binding(g: Grant) {
   return {
     view,
     build: 84,
-    schema: "test/1",
     filter: "failed",
     order: "shard,id",
     ...grant.parse(g),
@@ -121,10 +131,11 @@ export const initial: Claim[] = [
   { view, build: 84, shard: "linux", rev: 1, total: 3, failed: 1, ids: [0] },
   { view, build: 84, shard: "mac", rev: 1, total: 3, failed: 2 },
 ];
-export const target = { linux: 2, mac: 2, win: 1 };
+export const target = Object.freeze({ linux: 2, mac: 2, win: 1 });
 export const synthetic: Grant = {
   principal: "demo",
   scope: "fixture",
+  schema: "test/1",
   parents: [{ kt: "project", pk: 0 }],
   policy: "synthetic:1",
   epoch: "fixture-1",

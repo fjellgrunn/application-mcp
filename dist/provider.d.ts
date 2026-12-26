@@ -26,6 +26,10 @@ export type Question = z.infer<typeof question>;
 export declare const grant: z.ZodObject<{
     principal: z.ZodString;
     scope: z.ZodString;
+    schema: z.ZodEnum<{
+        "ci/1": "ci/1";
+        "test/1": "test/1";
+    }>;
     parents: z.ZodArray<z.ZodObject<{
         kt: z.ZodString;
         pk: z.ZodUnion<readonly [z.ZodInt, z.ZodString]>;
@@ -45,6 +49,7 @@ export type Grant = z.infer<typeof grant>;
 export declare function binding(g: Grant): {
     principal: string;
     scope: string;
+    schema: "ci/1" | "test/1";
     parents: {
         kt: string;
         pk: string | number;
@@ -57,7 +62,6 @@ export declare function binding(g: Grant): {
     prompt: string;
     view: string;
     build: number;
-    schema: string;
     filter: string;
     order: string;
 };
@@ -100,11 +104,11 @@ export declare const evidence: z.ZodObject<{
 export declare function merge(previous: Row[], received: unknown[]): Row[];
 export declare function supports(rows: Row[], shard: Shard, id: number, rev: number): boolean;
 export declare const initial: Claim[];
-export declare const target: {
-    linux: number;
-    mac: number;
-    win: number;
-};
+export declare const target: Readonly<{
+    linux: 2;
+    mac: 2;
+    win: 1;
+}>;
 export declare const synthetic: Grant;
 export declare class Reference implements Source {
     pull(scope: string, _required: Cut, detail: boolean, missing?: readonly Shard[]): {
@@ -112,7 +116,7 @@ export declare class Reference implements Source {
         view: string;
         build: number;
         shard: "mac" | "linux" | "win";
-        rev: number;
+        rev: 2 | 1;
         failed: number;
         total: number;
     }[];

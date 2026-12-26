@@ -1,7 +1,8 @@
-import { reference } from "./exact.js";
+import { reference, scopeOf } from "./exact.js";
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
 import type { Shard } from "@fjell/sync";
+import { isDeepStrictEqual as equal } from "node:util";
 import { z } from "zod";
 import {
   type Row,
@@ -12,6 +13,7 @@ import {
   binding,
   version,
   owner,
+  evidence,
 } from "./provider.js";
 
 export const label = z.enum([
@@ -21,7 +23,11 @@ export const label = z.enum([
 ]);
 export const selection = z.strictObject({
   shard: owner,
-  id: z.int().min(0).max(2),
+  id: z
+    .int()
+    .min(0)
+    .max(2)
+    .refine((n) => !Object.is(n, -0)),
   rev: version,
 });
 export type Proof = z.infer<typeof selection> & { reference: string };
@@ -30,6 +36,22 @@ export type Suggestion = Proof & {
   review: "suggested" | "owner-approved";
   idempotencyKey: string;
 };
+const recorded = selection.extend({
+  reference: evidence.shape.reference,
+  label,
+  review: z.enum(["suggested", "owner-approved"]),
+  idempotencyKey: z.uuid(),
+});
+function provenance(g: Grant) {
+  return {
+    view: "failed-tests/1",
+    scope: scopeOf(g),
+    namespace: g.scope,
+    expires: g.expires,
+    model: g.model,
+    prompt: g.prompt,
+  };
+}
 type Reading = ReturnType<typeof reference> & {
   revisions: Partial<Question["required"]>;
 } & { suggestions?: Suggestion[] };
@@ -73,6 +95,9 @@ function meaning(r: Reading) {
 }
 function refresh(s: State) {
   const changed: Question[] = [];
+  s.suggestions.sort((a, b) =>
+    a.shard < b.shard ? -1 : a.shard > b.shard ? 1 : a.id - b.id,
+  );
   s.suggestions = s.suggestions.filter((p) =>
     supports(s.rows, p.shard, p.id, p.rev),
   );
@@ -159,7 +184,7 @@ export class Journal {
       const s: State = row
         ? JSON.parse(String(row.state))
         : { rows: [], suggestions: [], watches: [], closed: false };
-      if (s.closed) throw Error("denied");
+      if (s.closed || g.expires <= Date.now()) throw Error("denied");
       result = fn(s);
       changed = refresh(s);
       const encoded = JSON.stringify(s);
@@ -174,6 +199,55 @@ export class Journal {
     }
     if (changed.length) for (const fn of this.#listeners) fn(key, changed);
     return structuredClone(result);
+  }
+  usable(g: Grant) {
+    const row = this.#db
+      .prepare("SELECT state FROM questions_v1 WHERE context=?")
+      .get(JSON.stringify(binding(g)));
+    return (
+      g.expires > Date.now() && (!row || !JSON.parse(String(row.state)).closed)
+    );
+  }
+  /** Trusted host only. Export the already sampled record, never log text. */
+  recorded(g: Grant) {
+    if (g.access !== "evidence") throw Error("denied");
+    return this.transaction(g, (s) => ({
+      context: provenance(g),
+      records: s.suggestions,
+    }));
+  }
+  /** Require a live host-verified grant for this exact recording authority.
+   * The verifier checks the authenticated origin, evidence references and
+   * owner approval if present. It must never trust peer-supplied roles. */
+  applyRecorded(
+    g: Grant,
+    packet: unknown,
+    verify: (copy: ReturnType<Journal["recorded"]>) => boolean,
+  ) {
+    if (g.access !== "evidence") throw Error("denied");
+    const { context, records } = z
+      .strictObject({ context: z.unknown(), records: z.array(recorded).max(9) })
+      .parse(packet);
+    const expected = provenance(g);
+    if (
+      !equal(context, expected) ||
+      verify(structuredClone({ context: expected, records })) !== true
+    )
+      throw Error("denied");
+    this.transaction(g, (s) => {
+      for (const r of records) {
+        if (!supports(s.rows, r.shard, r.id, r.rev)) throw Error("withdrawn");
+        const prior = s.suggestions.find(
+          (p) =>
+            p.idempotencyKey === r.idempotencyKey ||
+            (p.shard === r.shard && p.id === r.id),
+        );
+        if (!prior) s.suggestions.push(r);
+        else if (!equal({ ...prior, review: r.review }, r))
+          throw Error("owner-review-required");
+        else if (r.review === "owner-approved") prior.review = r.review;
+      }
+    });
   }
   receive(g: Grant, rows: unknown[]) {
     this.transaction(g, (s) => {

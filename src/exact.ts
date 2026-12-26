@@ -13,7 +13,7 @@ export function scopeOf(g: Grant): Scope {
   return {
     audience: g.epoch,
     policy: g.policy,
-    schema: "test/1",
+    schema: g.schema,
     key: { kt: "build", pk: 84, ...(loc.length ? { loc } : {}) },
     filters: {},
     order: ["shard", "id"],

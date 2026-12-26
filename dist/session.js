@@ -56,7 +56,7 @@ export class Session {
         try {
             const fresh = this.#current();
             return (!!fresh &&
-                this.#g.expires > Date.now() &&
+                this.#journal.usable(this.#g) &&
                 this.#key === JSON.stringify(binding(fresh)));
         }
         catch {
@@ -84,7 +84,7 @@ export class Session {
     call(name, input) {
         if (!this.checkAccess())
             return denied;
-        if (++this.metrics.calls > 64 || this.metrics.modelBytes > 120000)
+        if (++this.metrics.calls > 64 || this.metrics.modelBytes > 120000 - 8192)
             return { status: "limit", next: "stop" };
         try {
             if (!Object.hasOwn(args, name) ||
@@ -123,6 +123,8 @@ export class Session {
                 if (!value)
                     return { status: "unavailable-history", next: "stop" };
                 const { reference, text } = evidence.parse(value);
+                if (!j.transaction(g, (s) => supports(s.rows, shard, id, rev)))
+                    return { status: "withdrawn", next: "stop" };
                 const receipt = randomUUID();
                 this.#receipts.set(receipt, { shard, id, rev, reference });
                 return {
@@ -212,7 +214,7 @@ export class Session {
             ...suggestion,
             model: g.model,
             prompt: g.prompt,
-            schema: "test/1",
+            schema: g.schema,
             redaction: g.policy,
             key: sourceKey(g, shard, id),
             next: "stop",

@@ -43,10 +43,10 @@
     "prettier": "3.10.3"
   },
   "dependencies": {
-    "@fjell/sync": "https://codeload.github.com/fjellgrunn/sync/tar.gz/5136305db0854ec6c6e202d0e621edcdafc65dd6",
+    "@fjell/sync": "https://codeload.github.com/fjellgrunn/sync/tar.gz/2f22fc32a3efea0cecf28b435beabc3c35fe979c",
     "@modelcontextprotocol/sdk": "1.32.3",
     "zod": "4.6.7",
-    "@fjell/read-provider": "https://codeload.github.com/fjellgrunn/read-provider/tar.gz/5ac709e6b3efd377117cd3ffb71e2b2e912decdc"
+    "@fjell/read-provider": "https://codeload.github.com/fjellgrunn/read-provider/tar.gz/555472e3fe95b4f71dab02a5a5dfe075641da317"
   },
   "bin": {
     "fjell-application-mcp": "dist/cli.js"

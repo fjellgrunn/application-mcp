@@ -28,7 +28,10 @@
     "README.md",
     "LICENSE",
     "FJELL_AGENT.json",
-    "agent"
+    "agent",
+    "src",
+    "tests",
+    "tsconfig.json"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",

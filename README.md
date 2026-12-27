@@ -1,15 +1,22 @@
-# Fjell application MCP
+# Fjell Application MCP
 
-Build 84 initially shows three failures. Two reports are old and one is absent.
-Can the build owner rely on that count? Ask the application, refine the answer,
-then keep watching as a rerun changes a failed test without changing the total.
+This TypeScript server exposes a fixed, read-only application view through the Model Context Protocol (MCP). It returns authorized counts and record IDs, lets a client request a redacted excerpt and stores suggestions for separate owner review. A client can subscribe to changes or resume from a cursor.
 
-**Source edition 0.1.0** · [Agent instructions](AGENTS.md) · [API](agent/api.md) · [Operations](docs/playbooks.md) · [Trial](docs/trial.md) · [Release checks](https://github.com/fjellgrunn/application-mcp/tree/1f85793c20cdc17576da2baf34a1ca1a7d53fc45/verification)
+Version 0.1.0 supports one view of test results for Build 84. The host controls access, the source records and the private SQLite journal. To run diagnostics against an exported project, use the separate [Doctor MCP server](https://github.com/fjellgrunn/mcp).
 
-This opt-in TypeScript server supports the fixed, disjoint Build 84 view.
-The [Doctor server](https://github.com/fjellgrunn/mcp) stays separate.
-Doctor reports diagnostic counts and never needs these application records.
-There is no SQL, arbitrary file or network tool, source mutation or approval tool.
+[QuickStart](https://getfjell.com/quickstarts/watch-desk.html) · [Source 0.1.0](https://github.com/fjellgrunn/application-mcp/tree/248bb79811e70f6bc9dc206aa684f108df05ac17) · [API](agent/api.md)
+
+## Tools and inputs
+
+| Tool | Input | Result |
+| --- | --- | --- |
+| `ask` | Required revision per source and a detail flag | Count or IDs at those exact revisions, with any gaps |
+| `refine` | The same request | One attempt to retrieve missing, stale or incomplete inputs |
+| `excerpt` | Source, record ID and revision | Redacted record and a receipt for this session |
+| `propose` | Receipt and label | A suggestion for review |
+| `poll` | Required minimum revisions, detail flag and optional cursor | A snapshot or a page of changes |
+
+The server provides no tool for arbitrary SQL, files, remote URLs, source changes or approvals.
 
 ## Reproduce the answer
 
@@ -21,12 +28,11 @@ npm test
 npm run example
 ```
 
-The SDK client discovers the tools over stdio. It asks at Linux 2, Mac 2 and
-Windows 1. The first response has observed count 3 and no confirmed count.
+The SDK client discovers the tools over stdio. It requests `{linux: 2, mac: 2, win: 1}`. The first response has observed count 3 and no confirmed count.
 The second confirms **2 of 9**. The third identifies Linux 1 and Mac 2.
-These revisions form an owner cut. They do not imply a simultaneous snapshot.
+Each revision belongs to a separate source. The three results may have been recorded at different times.
 
-For a downloaded GitHub release, check SHA256SUMS and install
+For the [GitHub source release](https://github.com/fjellgrunn/application-mcp/releases/tag/v0.1.0), check SHA256SUMS and install
 `npm install --save-exact ./fjell-application-mcp-0.1.0.tgz`.
 Use `node node_modules/@fjell/application-mcp/examples/demo.mjs` in a clean
 consumer. To connect a local MCP client, launch the installed
@@ -49,17 +55,16 @@ flowchart LR
 
 Use [the integration guide](agent/use.md) to supply a live grant and scoped
 evidence. See [the trial](docs/trial.md) for a host-driven rerun and [the
-playbook](docs/playbooks.md) before changing a deployment. A suggestion
-cannot make a player eligible, override a record or submit a lineup.
+playbook](docs/playbooks.md) before changing a deployment. The host must review a suggestion before applying it.
 
 ## Choose a consumer
 
 | Source edition | Supported operation | Limit |
 |---|---|---|
 | [TypeScript Sync 0.2.0](https://github.com/fjellgrunn/sync/tree/v0.2.0) | Reduce complete shard reports from a minimum revision | Host supplies durable state and authentication |
-| [Python Sync 0.2.0](https://github.com/fjellgrunn/python-sync/tree/v0.2.0) | Exchange bounded snapshots over mutual TLS, persist a SQLite replica and ask for an exact cut | Host supplies grants and trust roots |
-| [Rust Sync 0.2.0](https://github.com/fjellgrunn/rust-sync/tree/v0.2.0) | Read and page authorized reports at exact revisions, or reduce a minimum cut | Host supplies transport and persistence |
-| [Read Provider 0.1.0](https://github.com/fjellgrunn/read-provider/tree/v0.1.0) | Resolve an exact cut through the TypeScript adapter | Only retained evidence can satisfy history |
+| [Python Sync 0.2.0](https://github.com/fjellgrunn/python-sync/tree/v0.2.0) | Exchange bounded snapshots over mutual TLS, persist a SQLite replica and query exact revisions | Host supplies grants and trust roots |
+| [Rust Sync 0.2.0](https://github.com/fjellgrunn/rust-sync/tree/v0.2.0) | Read and page authorized reports at exact revisions, or combine reports at minimum revisions | Host supplies transport and persistence |
+| [Read Provider 0.1.0](https://github.com/fjellgrunn/read-provider/tree/v0.1.0) | Query an exact revision for each owner through TypeScript | Only retained evidence can satisfy history |
 | Application MCP 0.1.0 | Ask, refine, excerpt, propose, subscribe and poll | Fixed view and explicit host authorization |
 
 Use [the canonical fixture](fixtures/build-84.json) to compare the seven
